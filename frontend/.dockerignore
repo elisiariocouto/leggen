@@ -1,0 +1,8 @@
+# Keep local builds the same as CI's, which start from a clean checkout: the
+# builder stage installs its own Linux node_modules and produces its own dist.
+node_modules
+dist
+dev-dist
+*.local
+*.log
+.DS_Store
