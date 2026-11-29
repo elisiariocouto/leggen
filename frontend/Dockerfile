@@ -1,5 +1,7 @@
-# Build stage
-FROM node:22-alpine AS builder
+# Build stage. The output is static files, identical for every platform, so
+# build once on the runner's native platform instead of under QEMU for each
+# target: npm under arm64 emulation dies with SIGILL and hangs the job.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 
 WORKDIR /app
 
