@@ -12,12 +12,22 @@ from leggen.errors import (
     describe_exception,
 )
 
+# bcrypt only reads the first 72 bytes of a password. bcrypt<5 truncated
+# silently; bcrypt 5 raises instead, which would lock out anyone whose
+# existing hash came from a longer password. Truncate explicitly to keep the
+# old behaviour.
+_BCRYPT_MAX_PASSWORD_BYTES = 72
+
+
+def _bcrypt_password(password: str) -> bytes:
+    return password.encode("utf-8")[:_BCRYPT_MAX_PASSWORD_BYTES]
+
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
     """Verify a plain password against a bcrypt hash."""
     try:
         return bcrypt.checkpw(
-            plain_password.encode("utf-8"), password_hash.encode("utf-8")
+            _bcrypt_password(plain_password), password_hash.encode("utf-8")
         )
     except ValueError:
         logger.warning("Malformed password hash in configuration")
@@ -26,7 +36,7 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
 
 def hash_password(password: str) -> str:
     """Hash a password using bcrypt."""
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    return bcrypt.hashpw(_bcrypt_password(password), bcrypt.gensalt()).decode("utf-8")
 
 
 def create_access_token(username: str, secret: str, expires_minutes: int = 60) -> str:

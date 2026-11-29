@@ -2,12 +2,18 @@
 
 from datetime import UTC, datetime, timedelta
 
+import bcrypt
 import jwt
 import pytest
 from fastapi.testclient import TestClient
 
 from leggen.errors import AuthenticationError, TokenExpiredError
-from leggen.utils.auth import create_access_token, decode_access_token
+from leggen.utils.auth import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+)
 
 
 @pytest.mark.api
@@ -226,3 +232,22 @@ class TestDecodeAccessToken:
         with pytest.raises(AuthenticationError) as exc_info:
             decode_access_token(token, self.SECRET)
         assert exc_info.value.code == "INVALID_CREDENTIALS"
+
+
+@pytest.mark.unit
+class TestPasswordHashing:
+    """bcrypt reads only 72 bytes; passwords longer than that keep working."""
+
+    LONG_PASSWORD = "correct horse battery staple " * 4  # 116 bytes
+
+    def test_long_password_round_trips(self):
+        password_hash = hash_password(self.LONG_PASSWORD)
+        assert verify_password(self.LONG_PASSWORD, password_hash)
+        assert not verify_password("wrong", password_hash)
+
+    def test_long_password_matches_hash_from_truncating_bcrypt(self):
+        """bcrypt<5 hashed only the first 72 bytes without complaint."""
+        legacy_hash = bcrypt.hashpw(
+            self.LONG_PASSWORD.encode("utf-8")[:72], bcrypt.gensalt(rounds=4)
+        ).decode("utf-8")
+        assert verify_password(self.LONG_PASSWORD, legacy_hash)
