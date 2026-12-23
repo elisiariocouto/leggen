@@ -446,7 +446,7 @@ wheels = [
 
 [[package]]
 name = "leggen"
-version = "2026.11.0rc2"
+version = "2026.12.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
