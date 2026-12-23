@@ -203,31 +203,25 @@ class SyncService:
 
         Session rows store the raw EnableBanking account objects, whose IBAN
         (when present) is the database account ID. Deleted accounts are left
-        out. With a per-account request, an account is kept when its UID or
-        IBAN was asked for — or when its IBAN is not known locally yet, in
-        which case `_sync_account` resolves it from the account details and
-        makes the final call.
+        out, see `_stays_deleted`. With a per-account request, an account is
+        kept when its UID or IBAN was asked for — or when its IBAN is not
+        known locally yet, in which case `_sync_account` resolves it from the
+        account details and makes the final call.
         """
         session_by_uid: dict[str, dict[str, Any]] = {}
         iban_by_uid: dict[str, str | None] = {}
         for session in sessions:
             for account in session.get("accounts", []) or []:
-                if isinstance(account, dict):
-                    uid = account.get("uid") or account.get("id")
-                    iban = (account.get("account_id") or {}).get("iban")
-                else:
-                    uid, iban = account, None
-                if uid:
-                    session_by_uid[uid] = session
-                    iban_by_uid[uid] = iban
-
-        deleted_ids = {
-            a["id"]
-            for a in self.accounts.get_accounts(include_deleted=True)
-            if a.get("status") == "DELETED"
-        }
-        for uid in deleted_ids:
-            session_by_uid.pop(uid, None)
+                if not isinstance(account, dict):
+                    account = {"uid": account}
+                uid = account.get("uid") or account.get("id")
+                if not uid:
+                    continue
+                stored_id, _ = self._identify_account(uid, account, session)
+                if self._stays_deleted(stored_id, uid, session):
+                    continue
+                session_by_uid[uid] = session
+                iban_by_uid[uid] = (account.get("account_id") or {}).get("iban")
 
         if account_ids:
             requested = set(account_ids)
@@ -243,6 +237,58 @@ class SyncService:
         run.logs.append(f"Found {len(session_by_uid)} accounts to sync")
         return session_by_uid
 
+    def _identify_account(
+        self, uid: str, account: dict[str, Any], session: dict[str, Any]
+    ) -> tuple[str, str | None]:
+        """The database ID of a bank account, and its identification hash.
+
+        The IBAN is the stored ID, so one real-world account stays one row
+        across consents and providers. Accounts without one (cards, mostly)
+        are recognised by EnableBanking's identification hash and keep the ID
+        they were first stored under; the UID only names a new account, as
+        every authorization issues a new one.
+
+        The hash is None when the session lists it for several accounts: it
+        cannot tell them apart, and matching on it would merge them.
+        """
+        identification_hash = account.get("identification_hash")
+        siblings = [
+            a.get("identification_hash")
+            for a in session.get("accounts") or []
+            if isinstance(a, dict)
+        ]
+        if siblings.count(identification_hash) > 1:
+            identification_hash = None
+
+        iban = (account.get("account_id") or {}).get("iban")
+        if iban:
+            return iban, identification_hash
+
+        known = (
+            self.accounts.find_by_identification_hash(identification_hash)
+            if identification_hash
+            else None
+        )
+        return (known["id"] if known else uid), identification_hash
+
+    def _stays_deleted(self, stored_id: str, uid: str, session: dict[str, Any]) -> bool:
+        """Whether the user deleted this account and has not re-linked it.
+
+        A deletion holds for the consents that existed when it was made;
+        authorizing the bank again afterwards brings the account back.
+        """
+        stored = self.accounts.get_account(stored_id)
+        if stored is None or stored["status"] != "DELETED":
+            return False
+
+        deleted_at = parse_datetime(stored.get("deleted_at"))
+        if deleted_at is None:
+            # Deleted before the time was recorded: only the same UID is
+            # certain to be the same consent.
+            return stored_id == uid
+        authorized_at = parse_datetime(session.get("created_at"))
+        return authorized_at is None or authorized_at <= deleted_at
+
     async def _sync_account(
         self,
         account_id: str,
@@ -254,9 +300,9 @@ class SyncService:
         """Fetch one account from EnableBanking and store what it returned."""
         details = await self.enablebanking.get_account_details(account_id)
 
-        # The IBAN is the stored ID, so one real-world account stays one row
-        # across providers.
-        stored_id = details.get("account_id", {}).get("iban") or account_id
+        stored_id, identification_hash = self._identify_account(
+            account_id, details, session
+        )
 
         # Authoritative per-account filter: accounts kept only because their
         # IBAN wasn't known locally are resolved now.
@@ -268,6 +314,11 @@ class SyncService:
             logger.debug(f"Skipping account {account_id}: not in requested accounts")
             return
 
+        # Sessions that list bare UIDs only reveal the stored account here.
+        if self._stays_deleted(stored_id, account_id, session):
+            logger.debug(f"Skipping account {account_id}: deleted")
+            return
+
         account_details = {
             "id": stored_id,
             "institution_id": session["aspsp_name"],
@@ -276,6 +327,7 @@ class SyncService:
             "name": details.get("name"),
             "currency": details.get("currency"),
             "created": session.get("created_at"),
+            "identification_hash": identification_hash,
         }
 
         balances = await self.enablebanking.get_account_balances(account_id)

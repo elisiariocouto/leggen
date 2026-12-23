@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any
 
 from leggen.repositories.db import get_db_connection
@@ -11,18 +12,22 @@ class AccountRepository:
         with get_db_connection() as conn:
             cursor = conn.cursor()
 
-            # Check if account exists and preserve display_name and logo
+            # Check if account exists and preserve what the bank doesn't send
             cursor.execute(
-                "SELECT display_name, logo FROM accounts WHERE id = ?",
+                "SELECT display_name, logo, identification_hash FROM accounts WHERE id = ?",
                 (account_data["id"],),
             )
             existing_row = cursor.fetchone()
             existing_display_name = existing_row[0] if existing_row else None
             existing_logo = existing_row[1] if existing_row else None
+            existing_hash = existing_row[2] if existing_row else None
 
             # Use existing values if not provided in account_data
             display_name = account_data.get("display_name", existing_display_name)
             logo = account_data.get("logo") or existing_logo
+            identification_hash = (
+                account_data.get("identification_hash") or existing_hash
+            )
 
             cursor.execute(
                 """INSERT OR REPLACE INTO accounts (
@@ -36,8 +41,10 @@ class AccountRepository:
                 last_accessed,
                 last_updated,
                 display_name,
-                logo
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                logo,
+                identification_hash,
+                deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     account_data["id"],
                     account_data["institution_id"],
@@ -50,6 +57,8 @@ class AccountRepository:
                     account_data.get("last_updated", account_data["created"]),
                     display_name,
                     logo,
+                    identification_hash,
+                    account_data.get("deleted_at"),
                 ),
             )
             conn.commit()
@@ -99,6 +108,21 @@ class AccountRepository:
                 return dict(row)
             return None
 
+    def find_by_identification_hash(
+        self, identification_hash: str
+    ) -> dict[str, Any] | None:
+        """The account carrying this EnableBanking identification hash.
+
+        An active account wins over a deleted one, then the most recent.
+        """
+        with get_db_connection(row_factory=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE identification_hash = ?"
+                " ORDER BY status = 'DELETED', created DESC LIMIT 1",
+                (identification_hash,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def delete_account(self, account_id: str, delete_data: bool = True) -> bool:
         """Soft-delete an account and optionally delete its associated data.
 
@@ -124,7 +148,8 @@ class AccountRepository:
                 )
 
             cursor.execute(
-                "UPDATE accounts SET status = 'DELETED' WHERE id = ?", (account_id,)
+                "UPDATE accounts SET status = 'DELETED', deleted_at = ? WHERE id = ?",
+                (datetime.now(UTC).isoformat(), account_id),
             )
             conn.commit()
             return True

@@ -1,5 +1,6 @@
 """Tests for the versioned schema migration runner."""
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,8 @@ from leggen.repositories.migrations._steps import Migration
 # everything the baseline creates except the columns later migrations add
 # (`categories.exclude_from_stats`, `sync_operations.warnings`,
 # `transactions.exclude_from_stats`, the rule columns on
-# `transaction_categories`) and the `category_rules` table, plus the
+# `transaction_categories`, `accounts.identification_hash` and
+# `accounts.deleted_at`) and the `category_rules` table, plus the
 # `category_keywords` table that migration 8 drops.
 _LEGACY_SCHEMA = (
     """CREATE TABLE accounts (
@@ -245,6 +247,8 @@ class TestLegacyDatabase:
             assert column_exists(cursor, "categories", "exclude_from_stats")
             assert column_exists(cursor, "sync_operations", "warnings")
             assert column_exists(cursor, "transactions", "exclude_from_stats")
+            assert column_exists(cursor, "accounts", "identification_hash")
+            assert column_exists(cursor, "accounts", "deleted_at")
             assert table_exists(cursor, "category_rules")
             for column in ("source", "ruleId", "exclude_from_stats"):
                 assert column_exists(cursor, "transaction_categories", column)
@@ -352,6 +356,56 @@ class TestLegacyDatabase:
             )
         finally:
             conn.close()
+
+    def test_backfills_identification_hashes_from_sessions(self, tmp_path):
+        """Accounts are matched by IBAN or UID; a hash two accounts of one
+        session share identifies neither, and unreadable rows are skipped."""
+        db = tmp_path / "legacy.db"
+        _build_legacy_db(db)
+        conn = sqlite3.connect(db)
+        conn.executemany(
+            "INSERT INTO accounts (id) VALUES (?)",
+            [("card-uid",), ("IBAN1",), ("pocket-1",), ("pocket-2",), ("bare-uid",)],
+        )
+        sessions = [
+            json.dumps(
+                [
+                    {"uid": "card-uid", "identification_hash": "hash-card"},
+                    {
+                        "uid": "current-uid",
+                        "account_id": {"iban": "IBAN1"},
+                        "identification_hash": "hash-iban",
+                    },
+                    {"uid": "pocket-1", "identification_hash": "hash-shared"},
+                    {"uid": "pocket-2", "identification_hash": "hash-shared"},
+                ]
+            ),
+            json.dumps(["bare-uid"]),
+            "not json",
+            None,
+        ]
+        conn.executemany(
+            "INSERT INTO sessions (session_id, aspsp_name, aspsp_country, accounts)"
+            " VALUES (?, 'BANK', 'PT', ?)",
+            [(f"sess-{i}", accounts) for i, accounts in enumerate(sessions)],
+        )
+        conn.commit()
+        conn.close()
+
+        run_migrations(db)
+
+        conn = sqlite3.connect(db)
+        try:
+            stored = dict(conn.execute("SELECT id, identification_hash FROM accounts"))
+        finally:
+            conn.close()
+        assert stored == {
+            "card-uid": "hash-card",
+            "IBAN1": "hash-iban",
+            "pocket-1": None,
+            "pocket-2": None,
+            "bare-uid": None,
+        }
 
     def test_inter_account_is_excluded_when_seeded_before_the_column_existed(
         self, tmp_path

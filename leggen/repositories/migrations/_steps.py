@@ -11,6 +11,7 @@ Add a schema change by appending a Migration here. Versions are contiguous
 from 1 and are validated at import.
 """
 
+import json
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -360,6 +361,43 @@ def _drop_category_keywords(cursor: sqlite3.Cursor) -> None:
     cursor.execute("DROP TABLE IF EXISTS category_keywords")
 
 
+def _accounts_identification_hash(cursor: sqlite3.Cursor) -> None:
+    """Add what keeps an account without an IBAN the same across consents.
+
+    `identification_hash` is EnableBanking's stable account identifier; the
+    UID such accounts (cards, mostly) are stored under changes with every
+    authorization. It is backfilled from the stored sessions so an account
+    is recognised even if the bank is re-linked before the next sync.
+    `deleted_at` tells a deletion apart from a later re-authorization.
+    """
+    add_column_if_missing(cursor, "accounts", "identification_hash", "TEXT")
+    add_column_if_missing(cursor, "accounts", "deleted_at", "DATETIME")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_accounts_identification_hash"
+        " ON accounts(identification_hash)"
+    )
+
+    cursor.execute("SELECT accounts FROM sessions WHERE accounts IS NOT NULL")
+    for (accounts_json,) in cursor.fetchall():
+        try:
+            accounts = json.loads(accounts_json)
+        except ValueError:
+            continue
+        # Older sessions list bare UIDs, which carry no hash.
+        accounts = [a for a in accounts or [] if isinstance(a, dict)]
+        hashes = [a.get("identification_hash") for a in accounts]
+        for account, account_hash in zip(accounts, hashes, strict=True):
+            # A hash shared within one session does not single out an account.
+            if not account_hash or hashes.count(account_hash) > 1:
+                continue
+            iban = (account.get("account_id") or {}).get("iban")
+            cursor.execute(
+                "UPDATE accounts SET identification_hash = ?"
+                " WHERE id = ? AND identification_hash IS NULL",
+                (account_hash, iban or account.get("uid") or account.get("id")),
+            )
+
+
 @dataclass(frozen=True)
 class Migration:
     """One schema change, applied inside its own transaction."""
@@ -379,6 +417,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "transactions_exclude_from_stats", _transactions_exclude_from_stats),
     Migration(7, "category_rules", _category_rules),
     Migration(8, "drop_category_keywords", _drop_category_keywords),
+    Migration(9, "accounts_identification_hash", _accounts_identification_hash),
 )
 
 LATEST_VERSION = len(MIGRATIONS)
